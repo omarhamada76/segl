@@ -1,0 +1,136 @@
+import { useState, useCallback, useEffect } from 'react'
+import { cn } from '@/lib/utils'
+import { Outlet, useNavigate, useLocation } from 'react-router-dom'
+import Sidebar from '@/components/Sidebar'
+import Header from '@/components/Header'
+import { useBarcodeScanner } from '@/hooks/useBarcodeScanner'
+import { useInvoiceStore } from '@/stores/invoiceStore'
+import { parseScannedBarcode } from '@/lib/scanCodes'
+import {
+  extractProductBarcodeForLookup,
+  normalizeInvoiceScanToken,
+  setInvoiceNewPendingBarcode,
+} from '@/lib/barcodeLookup'
+import { useAuthStore } from '@/stores/auth'
+import { getMe } from '@/api/auth'
+import { features } from '@/config/business'
+
+export default function DashboardLayout() {
+  const navigate = useNavigate()
+  const location = useLocation()
+  const addProductByBarcode = useInvoiceStore((s) => s.addProductByBarcode)
+  const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [toast, setToast] = useState<{ message: string; tone: 'error' | 'info' } | null>(null)
+
+  const token = useAuthStore((s) => s.token)
+  const setUser = useAuthStore((s) => s.setUser)
+
+  useEffect(() => {
+    if (!token) return
+    let active = true
+    getMe()
+      .then((u) => {
+        if (active && u) {
+          setUser(u)
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to sync user profile:', err)
+      })
+    return () => {
+      active = false
+    }
+  }, [token, setUser])
+
+  const showToast = useCallback((message: string, tone: 'error' | 'info' = 'error', durationMs = 2500) => {
+    setToast({ message, tone })
+    window.setTimeout(() => setToast(null), durationMs)
+  }, [])
+
+  // Only enable barcode scanner if the feature is turned on
+  useBarcodeScanner({
+    disabled: !features.barcode,
+    onScan: (barcode) => {
+      void (async () => {
+        const logical = normalizeInvoiceScanToken(extractProductBarcodeForLookup(barcode))
+        
+        // Use parseScannedBarcode to properly detect batch/bag labels.
+        const parsed = parseScannedBarcode(logical)
+        
+        if (parsed.kind === 'batch') {
+          const token = logical.includes(' ') || logical.includes('-') ? logical : `B${parsed.batchId}`
+          showToast('تم اكتشاف ملصق الدفعة — فتح شاشة الفاتورة', 'info', 3200)
+          setInvoiceNewPendingBarcode(token)
+          navigate(`/invoices/new?barcode=${encodeURIComponent(token)}`)
+          return
+        }
+        if (parsed.kind === 'bag' && features.bulkProducts) {
+          const token = `G${parsed.bagInstanceId}`
+          showToast('تم اكتشاف ملصق الكيس — فتح شاشة الفاتورة', 'info', 3200)
+          setInvoiceNewPendingBarcode(token)
+          navigate(`/invoices/new?barcode=${encodeURIComponent(token)}`)
+          return
+        }
+        // If we're on inventory, just update the search filter instead of navigating away
+        if (location.pathname === '/inventory') {
+          const params = new URLSearchParams(window.location.search)
+          params.set('search', barcode)
+          navigate(`/inventory?${params.toString()}`, { replace: true })
+          return
+        }
+
+        if (location.pathname === '/invoices/new') {
+          const params = new URLSearchParams(location.search)
+          params.set('barcode', logical)
+          setInvoiceNewPendingBarcode(logical)
+          navigate({ pathname: '/invoices/new', search: params.toString() }, { replace: true })
+          return
+        }
+
+        // For all other pages, navigate to the new invoice screen
+        setInvoiceNewPendingBarcode(logical)
+        navigate(`/invoices/new?barcode=${encodeURIComponent(logical)}`)
+      })()
+    },
+  })
+
+  return (
+    <div className="h-dvh max-h-dvh min-h-0 overflow-hidden flex flex-col bg-gray-50 dark:bg-gray-900 md:flex-row">
+      <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
+      {/* Mobile sidebar backdrop with blur */}
+      {sidebarOpen && (
+        <button
+          type="button"
+          aria-label="إغلاق القائمة"
+          className="fixed inset-0 z-40 bg-black/40 backdrop-blur-sm transition-all md:hidden"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <Header onMenuClick={() => setSidebarOpen((o) => !o)} />
+
+        <main className="min-h-0 flex-1 overflow-auto px-3 pb-3 sm:px-4 sm:pb-4 md:px-6 md:pb-6">
+          <div className="pt-3 sm:pt-4 md:pt-6 min-h-0">
+            <Outlet />
+          </div>
+        </main>
+        {toast && (
+          <div
+            className={cn(
+              "fixed bottom-6 left-1/2 -translate-x-1/2 z-[100] max-w-sm w-[calc(100vw-2.5rem)]",
+              "rounded-xl px-4 py-3 text-sm shadow-2xl ring-1 ring-black/5 animate-in fade-in slide-in-from-bottom-4 duration-300",
+              toast.tone === 'info'
+                ? 'bg-amber-600 text-white dark:bg-amber-500'
+                : 'bg-red-600 text-white dark:bg-red-500'
+            )}
+            role="status"
+          >
+            <div className="flex items-center gap-2">
+              <span className="flex-1 font-medium">{toast.message}</span>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
